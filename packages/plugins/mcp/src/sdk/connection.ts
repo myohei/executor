@@ -1,6 +1,11 @@
 import type { Client, FetchLike, OAuthClientProvider } from "@modelcontextprotocol/client";
 import { Effect, Layer, Option, Predicate, Schema, Stream } from "effect";
-import { HttpClient, HttpClientError, HttpClientRequest } from "effect/unstable/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+} from "effect/unstable/http";
 
 // NOTE: nothing from `@modelcontextprotocol/client` is imported eagerly —
 // value access goes through `loadMcpClientSdk` (see client-module.ts for the
@@ -21,7 +26,12 @@ import {
   McpOAuthReauthorizationRequired,
 } from "./errors";
 import { connectionHttpStatusFromCause, isStreamableHttpProtocolError } from "./http-status";
-import { detectInsufficientScope } from "@executor-js/sdk/core";
+import { withDefaultUserAgent } from "./user-agent";
+import {
+  detectInsufficientScope,
+  redirectRefusalFrom,
+  refusingCrossOriginRedirects,
+} from "@executor-js/sdk/core";
 
 // ---------------------------------------------------------------------------
 // Connection type
@@ -303,7 +313,7 @@ const fetchFromHttpClientLayer = (
     });
     const request = await applyBody(requestWithoutBody, headers, init?.body);
     const effect = Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient;
+      const client = refusingCrossOriginRedirects(yield* HttpClient.HttpClient);
       const response = yield* client.execute(request);
       const responseHeaders = new Headers();
       for (const [key, value] of Object.entries(response.headers)) {
@@ -446,6 +456,10 @@ const connectionFailure = (
       httpStatus: 403,
       insufficientScope: true,
     });
+  }
+  const redirect = redirectRefusalFrom(cause);
+  if (redirect !== undefined) {
+    return new McpConnectionError({ transport, message: redirect.message, failureKind: "http" });
   }
   const httpTransportError = nestedMcpHttpTransportError(cause);
   if (Option.isSome(httpTransportError)) {
@@ -625,13 +639,18 @@ export const createMcpConnector = (input: ConnectorInput): McpConnector => {
     });
   }
 
-  // Remote transport
-  const headers = input.headers ?? {};
+  // Remote transport. Both remote SDK transports apply `requestInit.headers`
+  // to every request they send, including OAuth metadata discovery, so the
+  // default User-Agent goes there.
+  const headers = withDefaultUserAgent(input.headers ?? {});
   const remoteTransport = input.remoteTransport ?? "auto";
-  const requestInit = Object.keys(headers).length > 0 ? { headers } : undefined;
-  const fetch = input.httpClientLayer
-    ? fetchFromHttpClientLayer(input.httpClientLayer, input.staticOAuthBearer === true)
-    : undefined;
+  const requestInit = { headers };
+  // Always the adapter, never the SDK's own fetch: it is what keeps
+  // credentials on the configured origin across redirects.
+  const fetch = fetchFromHttpClientLayer(
+    input.httpClientLayer ?? FetchHttpClient.layer,
+    input.staticOAuthBearer === true,
+  );
 
   const endpoint = buildEndpointUrl(input.endpoint, input.queryParams ?? {});
 
