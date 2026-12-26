@@ -1,6 +1,6 @@
 {
   "name": "@executor-js/example-all-plugins",
-  "version": "0.0.71",
+  "version": "0.0.72",
   "private": true,
   "type": "module",
   "scripts": {
@@ -21,6 +21,6 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "typescript": "latest"
+    "typescript": "7.0.2"
   }
 }
