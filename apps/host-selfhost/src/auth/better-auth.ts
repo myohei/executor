@@ -1,5 +1,5 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import {
   admin,
   bearer,
@@ -11,11 +11,25 @@ import {
 import { apiKey } from "@better-auth/api-key";
 import { type Client } from "@libsql/client";
 import { LibsqlDialect, type LibsqlDialectConfig } from "@libsql/kysely-libsql";
-import { Context } from "effect";
+import { Context, Effect, Option, Schema } from "effect";
 
 import { loadConfig } from "../config";
 import { seedOrgAndAdmin } from "./seed";
-import { consumeInviteCode, ensureInviteCodeTable, findRedeemableCode } from "./invites";
+import {
+  claimUnownedOrganization,
+  ensureInviteCodeTable,
+  ensureOneMembershipPerUser,
+  findRedeemableCode,
+  redeemInviteCode,
+} from "./invites";
+import {
+  ACCESS_UNAVAILABLE_MESSAGE,
+  isImpersonation,
+  NOT_A_MEMBER_MESSAGE,
+  resolveAnySession,
+  resolveInstanceMembership,
+} from "./membership";
+import { ROUTE_POLICIES } from "./route-policy";
 import { isAdmitted, isOAuthCallback, ssoProviderConfig } from "./sso";
 
 // The self-service signup gate: present only on the live (phase-2) auth
@@ -34,6 +48,191 @@ interface SignupGate {
 const SIGNUP_PATH = "/sign-up/email";
 
 let warnedInsecureTrustedOrigin = false;
+
+// ---------------------------------------------------------------------------
+// The guard in front of every Better Auth route: see ./route-policy.ts for the
+// policy of each. It also runs for this server's own `auth.api.*` calls.
+//
+// This runs BEFORE the bearer and api-key plugins' hooks, so `ctx` carries no
+// session yet for those credentials; it is resolved through `auth.api` instead.
+// ---------------------------------------------------------------------------
+
+const impersonationDisabled = () =>
+  new APIError("FORBIDDEN", { message: "Impersonation is not available on this instance" });
+
+interface AuthRouteContext {
+  /** The route's pattern (`/oauth2/callback/:providerId`), not the URL. */
+  readonly path: string;
+  /** Set for a request from outside; absent on this server's own calls. */
+  readonly request?: Request | undefined;
+  readonly headers?: Headers | undefined;
+  readonly body?: unknown;
+}
+
+const decodeIssuedCode = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      userId: Schema.optional(Schema.NullOr(Schema.String)),
+      requireConsent: Schema.optional(Schema.NullOr(Schema.Boolean)),
+    }),
+  ),
+);
+
+/**
+ * Whose credentials a `grant` request would issue, or `null` when it names no
+ * grant we know (the route then refuses it itself). Covers every credential those
+ * routes accept: a refresh token, an authorization code and a device code. An
+ * authorization code whose approval is still open is `"unapproved"`, and a
+ * credential that is not text is `"malformed"`.
+ */
+const grantSubject = async (
+  auth: Auth,
+  path: string,
+  body: unknown,
+): Promise<{ readonly userId: string } | "unapproved" | "malformed" | null> => {
+  const subject = (userId: string | null | undefined) => (userId ? { userId } : null);
+  const fields: Record<string, unknown> =
+    body instanceof FormData
+      ? Object.fromEntries(body.entries())
+      : typeof body === "object" && body !== null
+        ? { ...body }
+        : {};
+  const { adapter, internalAdapter } = await auth.$context;
+  if (path === "/device/token") {
+    if (typeof fields.device_code !== "string") return null;
+    const device = await adapter.findOne<{ readonly userId?: string | null }>({
+      model: "deviceCode",
+      where: [{ field: "deviceCode", value: fields.device_code }],
+    });
+    return subject(device?.userId);
+  }
+  // The route picks its branch from `grant_type`, so read them the same way.
+  if (fields.grant_type === "refresh_token") {
+    if (fields.refresh_token === undefined) return null;
+    if (typeof fields.refresh_token !== "string") return "malformed";
+    const token = await adapter.findOne<{ readonly userId?: string | null }>({
+      model: "oauthAccessToken",
+      where: [{ field: "refreshToken", value: fields.refresh_token }],
+    });
+    return subject(token?.userId);
+  }
+  if (fields.code === undefined) return null;
+  if (typeof fields.code !== "string") return "malformed";
+  const issued = await internalAdapter.findVerificationValue(fields.code);
+  if (!issued) return null;
+  return Option.match(decodeIssuedCode(issued.value), {
+    onNone: () => null,
+    onSome: (code) => (code.requireConsent ? "unapproved" : subject(code.userId)),
+  });
+};
+
+/** Whose MCP connection an approval or refusal decides, `null` when it names none. */
+const consentOwner = async (auth: Auth, body: unknown): Promise<string | null> => {
+  const code =
+    typeof body === "object" && body !== null && "consent_code" in body ? body.consent_code : null;
+  if (typeof code !== "string") return null;
+  const issued = await (await auth.$context).internalAdapter.findVerificationValue(code);
+  if (!issued) return null;
+  return Option.match(decodeIssuedCode(issued.value), {
+    onNone: () => null,
+    onSome: (open) => open.userId ?? null,
+  });
+};
+
+/** Who sent the invitation being accepted. */
+const invitationInviter = async (auth: Auth, body: unknown): Promise<string | null> => {
+  const id =
+    typeof body === "object" && body !== null && "invitationId" in body ? body.invitationId : null;
+  if (typeof id !== "string") return null;
+  const { adapter } = await auth.$context;
+  const invitation = await adapter.findOne<{ readonly inviterId: string }>({
+    model: "invitation",
+    where: [{ field: "id", value: id }],
+  });
+  return invitation?.inviterId ?? null;
+};
+
+/* oxlint-disable executor/no-try-catch-or-throw -- boundary: a Better Auth hook rejects a request by throwing APIError */
+const guardAuthRoute = async (
+  ctx: AuthRouteContext,
+  getOrganizationId: () => string,
+  gate: SignupGate | undefined,
+): Promise<void> => {
+  const { path } = ctx;
+  const policy = Object.hasOwn(ROUTE_POLICIES, path) ? ROUTE_POLICIES[path] : undefined;
+  if (path === "/admin/impersonate-user") throw impersonationDisabled();
+  if (policy === undefined || policy === "off" || (policy === "server" && ctx.request)) {
+    throw new APIError("NOT_FOUND");
+  }
+  const auth = gate?.getAuth();
+  // The seed's server-side calls carry no headers.
+  if (!auth || !ctx.headers) return;
+  const ref = { auth, organizationId: getOrganizationId() };
+  const read = async <A>(effect: Effect.Effect<A, unknown>): Promise<A> => {
+    const result = await Effect.runPromise(
+      effect.pipe(
+        Effect.map((value) => ({ value })),
+        Effect.catch(() => Effect.succeed(null)),
+      ),
+    );
+    if (!result) throw new APIError("SERVICE_UNAVAILABLE", { message: ACCESS_UNAVAILABLE_MESSAGE });
+    return result.value;
+  };
+
+  if (policy === "open" || policy === "server") return;
+  if (policy === "grant") {
+    const grant = await read(Effect.tryPromise(() => grantSubject(auth, path, ctx.body)));
+    if (grant === null) return;
+    if (grant === "malformed") {
+      throw new APIError("BAD_REQUEST", { error: "invalid_request" });
+    }
+    if (grant === "unapproved") {
+      throw new APIError("UNAUTHORIZED", {
+        error: "invalid_grant",
+        error_description: "This connection has not been approved",
+      });
+    }
+    if ((await read(resolveInstanceMembership(ref, grant.userId))) === null) {
+      throw new APIError("UNAUTHORIZED", {
+        error: path === "/device/token" ? "access_denied" : "invalid_grant",
+        error_description: NOT_A_MEMBER_MESSAGE,
+      });
+    }
+    return;
+  }
+
+  const session = await read(resolveAnySession(ref, ctx.headers));
+  if (session && isImpersonation(session.session)) throw new APIError("UNAUTHORIZED");
+  if (!session) {
+    if (policy === "memberOrAnonymous") return;
+    throw new APIError("UNAUTHORIZED");
+  }
+  if (path === "/organization/accept-invitation") {
+    const inviterId = await read(Effect.tryPromise(() => invitationInviter(auth, ctx.body)));
+    if (inviterId !== null && (await read(resolveInstanceMembership(ref, inviterId))) !== "admin") {
+      throw new APIError("FORBIDDEN", { message: "This invitation is no longer valid" });
+    }
+    if ((await read(resolveInstanceMembership(ref, session.user.id))) !== null) {
+      throw new APIError("BAD_REQUEST", { message: "You are already a member" });
+    }
+  }
+  if (policy === "session") return;
+  const role = await read(resolveInstanceMembership(ref, session.user.id));
+  if (role === null) throw new APIError("FORBIDDEN", { message: NOT_A_MEMBER_MESSAGE });
+  if (path === "/oauth2/consent") {
+    const owner = await read(Effect.tryPromise(() => consentOwner(auth, ctx.body)));
+    if (owner !== session.user.id) {
+      throw new APIError("UNAUTHORIZED", {
+        error: "invalid_request",
+        error_description: "Invalid code",
+      });
+    }
+  }
+  if (policy === "admin" && role !== "admin") {
+    throw new APIError("FORBIDDEN", { message: "Only an organization admin can do this" });
+  }
+};
+/* oxlint-enable executor/no-try-catch-or-throw */
 
 // ---------------------------------------------------------------------------
 // Better Auth instance over the SAME libSQL CONNECTION as the FumaDB executor
@@ -165,7 +364,11 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
       // (`plugins/organization/routes/crud-org.mjs` — verified against the
       // installed build, and covered by every node test here, all of which boot
       // through that path).
-      organization({ allowUserToCreateOrganization: false }),
+      //
+      // `membershipLimit`: Better Auth's default is 100, and it refuses to add
+      // the next member AFTER creating their account. Without a membership that
+      // person has no access, so self-host sets no practical limit.
+      organization({ allowUserToCreateOrganization: false, membershipLimit: 1_000_000 }),
       admin(),
       apiKey({ enableSessionForAPIKeys: true, rateLimit: { enabled: false } }),
       bearer(),
@@ -198,17 +401,21 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
         oidcConfig: { loginPage: "/login", consentPage: "/mcp-consent" },
       }),
     ],
+    hooks: { before: createAuthMiddleware((ctx) => guardAuthRoute(ctx, getOrganizationId, gate)) },
     databaseHooks: {
       session: {
         create: {
-          // Single-org instance: pin every session to the one organization, so
-          // every authenticated user resolves to the org scope. The org id is
+          // Single-org instance: pin every session to the one organization. This
+          // is a default scope, NOT a grant: whether the user is still a member
+          // is decided per request (see ./membership.ts). The org id is
           // read late (the seed resolves it AFTER this instance is built — see
           // buildBetterAuth); no session is created during the seed, so the
           // empty initial value is never observed.
-          before: async (session: Record<string, unknown>) => ({
-            data: { ...session, activeOrganizationId: getOrganizationId() },
-          }),
+          before: async (session: Record<string, unknown>) => {
+            // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a Better Auth create hook rejects by throwing APIError
+            if (isImpersonation(session)) throw impersonationDisabled();
+            return { data: { ...session, activeOrganizationId: getOrganizationId() } };
+          },
         },
       },
       // The signup gate. First-run: an org with ZERO members is unclaimed, so
@@ -247,7 +454,7 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
                       message: "An invite code is required to sign up.",
                     });
                   }
-                  if (!(await findRedeemableCode(gate.client, code))) {
+                  if (!(await findRedeemableCode(gate.client, gate.organizationId, code))) {
                     // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a Better Auth create hook rejects a request by throwing APIError
                     throw new APIError("FORBIDDEN", {
                       message: "That invite code is invalid, already used, or expired.",
@@ -257,50 +464,29 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
                 after: async (user, context) => {
                   const auth = gate.getAuth();
                   if (!auth) return;
-                  if (context?.path !== SIGNUP_PATH) {
-                    // An SSO user that reached `after` was admitted by
-                    // `before`; joining the instance org as a member is what an
-                    // invite redemption would have done. Server-side creation
-                    // (no callback path) is left alone — the seed manages its
-                    // own membership.
-                    const sso = config.sso;
-                    if (
-                      isOAuthCallback(context?.path) &&
-                      sso !== undefined &&
-                      isAdmitted(sso, user)
-                    ) {
-                      await auth.api.addMember({
-                        body: {
-                          userId: user.id,
-                          role: "member",
-                          organizationId: gate.organizationId,
-                        },
+                  const isSignUp = context?.path === SIGNUP_PATH;
+                  const sso = config.sso;
+                  const isSso =
+                    isOAuthCallback(context?.path) && sso !== undefined && isAdmitted(sso, user);
+                  // Server-side creation is left alone: the seed manages its own
+                  // membership.
+                  if (!isSignUp && !isSso) return;
+                  const joined = isSignUp
+                    ? await joinBySignUp(gate, auth, user, inviteCodeFrom(context))
+                    : await joinBySso(gate, auth, user);
+                  if (joined === "joined") return;
+                  // Nobody gets an account without a membership: they could not
+                  // use it, nor sign up again with a new invite.
+                  const { internalAdapter } = await auth.$context;
+                  await internalAdapter.deleteUser(user.id);
+                  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a Better Auth create hook rejects a request by throwing APIError
+                  throw joined === "refused"
+                    ? new APIError("FORBIDDEN", {
+                        message: "That invite code is invalid, already used, or expired.",
+                      })
+                    : new APIError("SERVICE_UNAVAILABLE", {
+                        message: "Sign-up could not be completed. Try again.",
                       });
-                    }
-                    return;
-                  }
-                  // First user into an empty org becomes its owner (no code).
-                  if (await orgHasNoMembers(gate)) {
-                    await auth.api.addMember({
-                      body: { userId: user.id, role: "owner", organizationId: gate.organizationId },
-                    });
-                    return;
-                  }
-                  const code = inviteCodeFrom(context);
-                  if (!code) return;
-                  const redeemable = await findRedeemableCode(gate.client, code);
-                  if (!redeemable) return;
-                  await auth.api.addMember({
-                    body: {
-                      userId: user.id,
-                      role: redeemable.role,
-                      organizationId: gate.organizationId,
-                    },
-                  });
-                  await consumeInviteCode(gate.client, code, {
-                    usedBy: user.id,
-                    usedByEmail: user.email,
-                  });
                 },
               },
             },
@@ -308,6 +494,55 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
         : {}),
     },
   } satisfies BetterAuthOptions;
+};
+
+type JoinOutcome = "joined" | "refused" | "failed";
+
+/**
+ * Give a new email sign-up its membership. Better Auth runs `create.after` once
+ * the whole sign-up has run, INCLUDING when a later step of it failed, so first
+ * make sure there is a working account to give it to.
+ */
+const joinBySignUp = async (
+  gate: SignupGate,
+  auth: Auth,
+  user: { readonly id: string; readonly email: string },
+  code: string | undefined,
+): Promise<JoinOutcome> => {
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: Promise-based Better Auth hook; any failure must roll the account back
+  try {
+    const { internalAdapter } = await auth.$context;
+    const accounts = await internalAdapter.findAccounts(user.id);
+    const sessions = await internalAdapter.listSessions(user.id);
+    if (accounts.length === 0 || sessions.length === 0) return "failed";
+    // First user into an empty org becomes its owner (no code).
+    if (await claimUnownedOrganization(gate.client, gate.organizationId, user.id)) return "joined";
+    if (code === undefined) return "refused";
+    const redeemed = await redeemInviteCode(gate.client, gate.organizationId, code, {
+      usedBy: user.id,
+      usedByEmail: user.email,
+    });
+    return redeemed ? "joined" : "refused";
+  } catch {
+    return "failed";
+  }
+};
+
+/** An admitted SSO user joins as a member, as an invite redemption would do. */
+const joinBySso = async (
+  gate: SignupGate,
+  auth: Auth,
+  user: { readonly id: string },
+): Promise<JoinOutcome> => {
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: Promise-based Better Auth hook; any failure must roll the account back
+  try {
+    await auth.api.addMember({
+      body: { userId: user.id, role: "member", organizationId: gate.organizationId },
+    });
+    return "joined";
+  } catch {
+    return "failed";
+  }
 };
 
 // The invite code rides on the signup request body (`{ name, email, password,
@@ -359,6 +594,22 @@ export class BetterAuth extends Context.Service<BetterAuth, BetterAuthHandle>()(
 ) {}
 
 /**
+ * Self-host has no impersonation. End sessions an older version created, and log
+ * each one, because the row is its only record.
+ */
+const dropImpersonationSessions = async (client: Client): Promise<void> => {
+  const { rows } = await client.execute(
+    `DELETE FROM session WHERE "impersonatedBy" IS NOT NULL
+     RETURNING "userId", "impersonatedBy", "createdAt"`,
+  );
+  for (const row of rows) {
+    console.warn(
+      `[executor] Ended an impersonation session: user ${row.impersonatedBy} acted as user ${row.userId} from ${row.createdAt}. API keys and MCP sign-ins made during it belong to ${row.userId} and still work; see the 1.6.12 release notes.`,
+    );
+  }
+};
+
+/**
  * Build the single Better Auth instance: migrate, seed the org+admin, and pin
  * the resolved org id into the (late-bound) session hook and signup gate.
  * runMigrations and the seed are idempotent, so this is safe on every boot.
@@ -401,6 +652,8 @@ export const buildBetterAuth = async (client: Client): Promise<BetterAuthHandle>
   // `runMigrations()` flows through the LibsqlDialect and is idempotent.
   await (await auth.$context).runMigrations();
   await ensureInviteCodeTable(client);
+  await ensureOneMembershipPerUser(client);
+  await dropImpersonationSessions(client);
   const { organizationId, organizationName } = await seedOrgAndAdmin(auth, client, config);
   orgRef.id = organizationId;
 
